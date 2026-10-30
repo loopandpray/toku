@@ -29,7 +29,9 @@ RETRYABLE_ERRORS = (
 
 _notices = Console(stderr=True)
 
-DEFAULT_TIMEOUT = 60.0
+# Streaming reasoning models can think for a minute or more before the first
+# content token, so a short read timeout cuts off perfectly healthy requests.
+DEFAULT_TIMEOUT = 300.0
 DEFAULT_MAX_RETRIES = 2
 
 
@@ -101,7 +103,10 @@ class LLMClient:
             raise value
 
     def _stream_request(
-        self, kwargs: Dict[str, Any], on_text: Optional[Callable[[str], None]]
+        self,
+        kwargs: Dict[str, Any],
+        on_text: Optional[Callable[[str], None]],
+        on_reasoning: Optional[Callable[[str], None]] = None,
     ) -> Any:
         """Stream a request, forwarding deltas, while staying cancellable."""
         outcome: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
@@ -119,6 +124,10 @@ class LLMClient:
                     delta = getattr(choices[0], "delta", None)
                     if delta is None:
                         continue
+
+                    thinking = _reasoning_text(delta)
+                    if thinking:
+                        outcome.put(("reasoning", thinking))
 
                     text = getattr(delta, "content", None)
                     if text:
@@ -154,6 +163,10 @@ class LLMClient:
                 if on_text is not None:
                     on_text(value)
                 continue
+            if kind == "reasoning":
+                if on_reasoning is not None:
+                    on_reasoning(value)
+                continue
             if kind == "error":
                 raise value
             return value
@@ -182,6 +195,7 @@ class LLMClient:
         timeout: Optional[float] = None,
         stream: Optional[bool] = None,
         on_text: Optional[Callable[[str], None]] = None,
+        on_reasoning: Optional[Callable[[str], None]] = None,
     ) -> Any:
         """Send a chat completion request, retrying transient failures."""
         kwargs: Dict[str, Any] = {
@@ -191,6 +205,11 @@ class LLMClient:
         }
         if tools:
             kwargs["tools"] = tools
+        # Providers that support OpenAI's reasoning_effort can be tuned from the
+        # environment; unknown values are ignored rather than hard-failing.
+        effort = os.getenv("LLM_REASONING_EFFORT", "").strip()
+        if effort:
+            kwargs["reasoning_effort"] = effort
 
         use_stream = self.stream if stream is None else stream
         if use_stream:
@@ -200,7 +219,7 @@ class LLMClient:
         for attempt in range(self.max_retries + 1):
             try:
                 if use_stream:
-                    return self._stream_request(kwargs, on_text)
+                    return self._stream_request(kwargs, on_text, on_reasoning)
                 return self._create_interruptible(kwargs)
             except RETRYABLE_ERRORS as e:
                 last_error = e
@@ -215,9 +234,13 @@ class LLMClient:
             except Exception as e:
                 raise LLMError(f"LLM API error: {e}") from e
 
-        raise LLMError(
-            f"LLM API error after {self.max_retries + 1} attempts: {last_error}"
-        )
+        message = f"LLM API error after {self.max_retries + 1} attempts: {last_error}"
+        if isinstance(last_error, APITimeoutError):
+            message += (
+                f" (no data for {self.timeout:.0f}s; slow reasoning models may need "
+                "a larger LLM_TIMEOUT)"
+            )
+        raise LLMError(message)
 
     # ------------------------------------------------------------------ parsing
 
@@ -227,6 +250,12 @@ class LLMClient:
             content = response.choices[0].message.content
             return content if content is not None else ""
         return ""
+
+    def get_reasoning(self, response: Any) -> str:
+        """Extract reasoning text from a non-streamed response, if present."""
+        if not response.choices or not response.choices[0].message:
+            return ""
+        return _reasoning_text(response.choices[0].message)
 
     def get_tool_calls(self, response: Any) -> List[Dict[str, Any]]:
         """Extract tool calls from response."""
@@ -242,6 +271,15 @@ class LLMClient:
                     }
                 })
         return tool_calls
+
+
+def _reasoning_text(obj: Any) -> str:
+    """Reasoning text from a delta/message, across the provider dialects."""
+    for attribute in ("reasoning_content", "reasoning"):
+        value = getattr(obj, attribute, None)
+        if isinstance(value, str) and value:
+            return value
+    return ""
 
 
 def _env_float(name: str, default: float) -> float:

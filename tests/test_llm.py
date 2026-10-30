@@ -70,6 +70,11 @@ def test_request_carries_timeout_and_tools(client):
     assert call["tools"] == [{"type": "function"}]
 
 
+def test_default_timeout_allows_slow_reasoning(client):
+    # Reasoning models can think for over a minute before the first token.
+    assert client.timeout >= 300
+
+
 def test_missing_api_key_raises(monkeypatch):
     monkeypatch.delenv("LLM_API_KEY", raising=False)
     monkeypatch.setattr(llm_module, "load_dotenv", lambda *a, **k: None)
@@ -135,6 +140,46 @@ def test_streaming_assembles_tool_call_deltas():
     assert calls[0]["function"]["arguments"] == '{"path": "a.py"}'
 
 
+
+
+def reasoning_chunk(reasoning):
+    return SimpleNamespace(
+        choices=[SimpleNamespace(delta=SimpleNamespace(
+            content=None, tool_calls=None, reasoning_content=reasoning,
+        ))]
+    )
+
+
+def test_streaming_forwards_reasoning_separately_from_text():
+    client, _ = streaming_client([
+        reasoning_chunk("Let me "),
+        reasoning_chunk("think."),
+        chunk("Answer"),
+    ])
+    reasoning, text = [], []
+    response = client.chat(
+        [{"role": "user", "content": "hi"}],
+        on_text=text.append,
+        on_reasoning=reasoning.append,
+    )
+
+    assert reasoning == ["Let me ", "think."]
+    assert text == ["Answer"]
+    assert client.get_response_text(response) == "Answer"
+
+
+def test_reasoning_is_read_from_non_streamed_message():
+    client = LLMClient.__new__(LLMClient)
+    message = SimpleNamespace(content="hi", reasoning_content="pondering")
+    response = SimpleNamespace(choices=[SimpleNamespace(message=message)])
+    assert client.get_reasoning(response) == "pondering"
+
+
+def test_reasoning_absent_is_empty_string():
+    client = LLMClient.__new__(LLMClient)
+    message = SimpleNamespace(content="hi", tool_calls=None)
+    response = SimpleNamespace(choices=[SimpleNamespace(message=message)])
+    assert client.get_reasoning(response) == ""
 
 
 def test_parses_text_and_tool_calls():

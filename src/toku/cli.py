@@ -1,17 +1,21 @@
 """CLI entry point for Toku."""
 
+import os
 import re
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Tuple
 
 import typer
-from rich.console import Console
+from rich.console import Console, Group
+from rich.prompt import Prompt
 from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.syntax import Syntax
 from rich.table import Table
+from rich.text import Text
 
 # Windows consoles and redirected output often default to a legacy code page
 # (cp1252/cp437), where box-drawing and status glyphs raise UnicodeEncodeError.
@@ -24,11 +28,15 @@ for _stream in (sys.stdout, sys.stderr):
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.completion import Completer, Completion
+from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.history import FileHistory
+from prompt_toolkit.styles import Style
 
 from .agent import Agent
 from .mcp import TOOL_PREFIX
 from .permissions import PathPermissionError, PermissionManager
+from .select import SelectorUnavailable, select_option
+from .ui import AgentUI
 
 app = typer.Typer(
     name="toku",
@@ -43,10 +51,19 @@ SLASH_COMMANDS = {
     "/diff": "Show git diff of uncommitted changes",
     "/save": "Save the current session",
     "/sessions": "List saved sessions",
+    "/history": "Load a previous session",
     "/status": "Show agent status",
+    "/think": "Toggle streamed reasoning (on/off)",
+    "/compact": "Summarize older turns to free up context",
     "/mcp": "List MCP servers (/mcp restart to reconnect)",
     "/exit": "Exit the agent",
 }
+
+SESSION_STYLE = Style.from_dict({
+    "prompt": "bold ansibrightcyan",
+    "bottom-toolbar": "bg:#262626 #909090",
+})
+PROMPT = FormattedText([("class:prompt", "\u276f ")])
 
 MENTION_RE = re.compile(r"@([^\s@]+)")
 MAX_ATTACHMENT_BYTES = 200_000
@@ -149,7 +166,7 @@ def extract_attachments(
     return attachments, warnings
 
 
-def _make_session(project_root: Path) -> Optional[PromptSession]:
+def _make_session(project_root: Path, toolbar=None) -> Optional[PromptSession]:
     """Build a REPL prompt with history and completion, or None without a TTY."""
     if not sys.stdin.isatty():
         return None
@@ -163,10 +180,140 @@ def _make_session(project_root: Path) -> Optional[PromptSession]:
             # Open the menu as soon as "/" or "@" is typed, not just on Tab.
             complete_while_typing=True,
             reserve_space_for_menu=8,
+            style=SESSION_STYLE,
+            bottom_toolbar=toolbar,
         )
     except Exception:
         # e.g. Git Bash / a TERM without a real Windows console buffer.
         return None
+
+
+def _print_banner(agent: Agent) -> None:
+    from . import __version__
+
+    brand = Text.assemble(
+        ("\u25cf ", "bold cyan"), ("Toku", "bold cyan"), (f"  v{__version__}", "dim")
+    )
+    context = Text.assemble(
+        (agent.llm.model, "cyan"),
+        ("  \u00b7  ", "dim"),
+        (str(agent.tools.project_root), "dim"),
+    )
+    hints = Text.assemble(
+        ("/", "bold"), (" commands   ", "dim"),
+        ("@", "bold"), (" files   ", "dim"),
+        ("Ctrl+C", "bold"), (" cancels", "dim"),
+    )
+    console.print()
+    console.print(
+        Panel(
+            Group(brand, context, Text(""), hints),
+            border_style="bright_black",
+            padding=(0, 2),
+            expand=False,
+        )
+    )
+
+
+def _toolbar(agent: Agent):
+    def render():
+        state = "on" if agent.ui.thinking else "off"
+        label = agent.session_title or agent.tools.project_root.name
+        if len(label) > 36:
+            label = label[:33] + "..."
+        return FormattedText([
+            ("class:bottom-toolbar", f" {agent.llm.model} "),
+            ("class:bottom-toolbar", f"\u00b7 {label} "),
+            ("class:bottom-toolbar", f"\u00b7 think {state} "),
+            ("class:bottom-toolbar", "\u00b7 / commands  @ files "),
+        ])
+
+    return render
+
+
+def _format_when(timestamp: str) -> str:
+    try:
+        return datetime.fromisoformat(timestamp).strftime("%Y-%m-%d %H:%M")
+    except (TypeError, ValueError):
+        return (timestamp or "")[:16]
+
+
+def _session_turns(agent: Agent) -> int:
+    return sum(1 for m in agent.messages if m.get("role") == "user")
+
+
+def _replay_session(agent: Agent) -> None:
+    """Print the restored conversation so the user can see where it left off."""
+    title = agent.session_title or agent.session_name
+    console.print()
+    console.print(
+        Panel(
+            f"[bold]{title}[/bold]\n"
+            f"[dim]{agent.session_name} \u00b7 {_session_turns(agent)} turns \u00b7 "
+            f"{len(agent.messages)} messages[/dim]",
+            border_style="bright_black",
+            title="[bold]Session[/bold]",
+            padding=(0, 2),
+            expand=False,
+        )
+    )
+    for message in agent.messages:
+        role = message.get("role")
+        content = str(message.get("content") or "")
+        if role == "user":
+            content = content.split("\n\n<attached_file")[0].strip()
+            console.print()
+            console.print(Text(f"\u276f {content}", style="bold"))
+        elif role == "assistant" and content.strip():
+            console.print(Text("\u25cf Toku", style="bold cyan"))
+            if len(content) > 2000:
+                console.print(Markdown(content[:2000]))
+                console.print("[dim]\u2026 truncated[/dim]")
+            else:
+                console.print(Markdown(content))
+    console.print()
+
+
+def _choose_session(agent: Agent) -> Optional[str]:
+    """Interactive picker over this project's saved sessions."""
+    sessions = agent.list_sessions(project_only=True)
+    if not sessions:
+        console.print("[dim]No saved sessions for this project yet.[/dim]")
+        return None
+
+    labels = [
+        f"{session['title'][:60]}  ({session['messages']} msgs, {_format_when(session['timestamp'])})"
+        for session in sessions
+    ]
+
+    if sys.stdin.isatty():
+        try:
+            selected = select_option(
+                "Load which session?",
+                [(session["name"], label) for session, label in zip(sessions, labels)],
+            )
+        except SelectorUnavailable:
+            pass  # fall through to the numbered list
+        else:
+            return selected
+
+    table = Table(title="Session history")
+    table.add_column("#", justify="right")
+    table.add_column("Session")
+    for index, label in enumerate(labels, start=1):
+        table.add_row(str(index), label)
+    console.print(table)
+
+    try:
+        choice = Prompt.ask("Load which session? (blank to cancel)", default="", show_default=False)
+    except (KeyboardInterrupt, EOFError):
+        return None
+    if not choice.strip().isdigit():
+        return None
+    index = int(choice.strip())
+    if 1 <= index <= len(sessions):
+        return sessions[index - 1]["name"]
+    return None
 
 
 def _print_mcp_status(agent: Agent) -> None:
@@ -224,12 +371,14 @@ def _run_slash_command(agent: Agent, command: str) -> bool:
             "[bold]Tips[/bold]\n"
             "  Type / for the command menu and @ for file paths (Tab also completes)\n"
             "  @path/to/file attaches that file to your message\n"
-            "  Read-only tools run without asking; edits and commands need approval",
+            "  Read-only tools run without asking; edits and commands need approval\n"
+            "  /think toggles streamed model reasoning",
             border_style="cyan",
         ))
     elif name == "/clear":
-        agent.clear_history()
-        console.print("[dim]History cleared[/dim]")
+        previous = agent.clear_history()
+        console.print("[dim]History cleared; started a new session[/dim]")
+        console.print(f"[dim]Previous session kept as {previous}[/dim]")
     elif name == "/diff":
         try:
             result = subprocess.run(
@@ -255,14 +404,27 @@ def _run_slash_command(agent: Agent, command: str) -> bool:
                 console.print("[dim]No saved sessions[/dim]")
             else:
                 table = Table(title="Saved Sessions")
-                table.add_column("Name")
-                table.add_column("Timestamp")
-                table.add_column("Messages")
+                table.add_column("Session")
+                table.add_column("Messages", justify="right")
+                table.add_column("Last used")
                 for session in sessions:
-                    table.add_row(session["name"], session["timestamp"], str(session["messages"]))
+                    marker = " [dim](current)[/dim]" if session["name"] == agent.session_name else ""
+                    table.add_row(
+                        session["title"] + marker,
+                        str(session["messages"]),
+                        _format_when(session["timestamp"]),
+                    )
                 console.print(table)
         except Exception as e:
             console.print(f"[red]Error:[/red] {e}")
+    elif name == "/history":
+        chosen = _choose_session(agent)
+        if not chosen:
+            return True
+        if agent.load_session(chosen):
+            _replay_session(agent)
+        else:
+            console.print(f"[red]Could not load session:[/red] {chosen}")
     elif name == "/status":
         status = agent.get_status()
         console.print(Panel(
@@ -271,10 +433,33 @@ def _run_slash_command(agent: Agent, command: str) -> bool:
             f"[bold]Model:[/bold] {status['model']}\n"
             f"[bold]Project root:[/bold] {status['project_root']}\n"
             f"[bold]MCP servers:[/bold] {len(agent.mcp.clients)} connected"
-            f" / {len(agent.mcp.configs)} configured",
+            f" / {len(agent.mcp.configs)} configured\n"
+            f"[bold]Streaming:[/bold] {'on' if status['streaming'] else 'off'}\n"
+            f"[bold]Thinking:[/bold] {'on' if status['thinking'] else 'off'}\n"
+            f"[bold]Session:[/bold] {status['session_title'] or status['session']}\n"
+            f"[dim]{status['session_file']}[/dim]",
             title="Agent Status",
             border_style="cyan",
         ))
+    elif name == "/compact":
+        console.print("[dim]Compacting conversation...[/dim]")
+        try:
+            result = agent.compact()
+        except Exception as e:
+            console.print(f"[red]Compaction failed:[/red] {e}")
+        else:
+            console.print(
+                f"[green]Compacted[/green] {result['messages_before']} -> "
+                f"{result['messages_after']} messages "
+                f"({result['chars_before']:,} -> {result['chars_after']:,} characters)"
+            )
+    elif name == "/think":
+        if argument in ("on", "off"):
+            agent.ui.thinking = argument == "on"
+        else:
+            agent.ui.thinking = not agent.ui.thinking
+        state = "on" if agent.ui.thinking else "off"
+        console.print(f"[dim]Reasoning display {state}.[/dim]")
     elif name == "/mcp":
         if argument in ("restart", "reload", "connect"):
             agent.mcp.restart()
@@ -291,6 +476,9 @@ def main(
     project_root: Optional[str] = typer.Option(None, "--project", "-p", help="Project root directory"),
     load_session: Optional[str] = typer.Option(None, "--load", "-l", help="Load a saved session"),
     ask_reads: bool = typer.Option(False, "--ask-reads", help="Ask before read-only tools too"),
+    no_thinking: bool = typer.Option(False, "--no-thinking", help="Hide streamed model reasoning"),
+    continue_session: bool = typer.Option(False, "--continue", "-c", help="Resume this project's most recent session"),
+    show_history: bool = typer.Option(False, "--history", help="Pick a previous session to resume"),
     ctx: typer.Context = typer.Context,
 ):
     """Toku - A terminal-based AI coding agent."""
@@ -301,6 +489,9 @@ def main(
             project_root=project_root,
             load_session=load_session,
             ask_reads=ask_reads,
+            no_thinking=no_thinking,
+            continue_session=continue_session,
+            show_history=show_history,
         )
 
 
@@ -310,35 +501,64 @@ def chat(
     project_root: Optional[str] = typer.Option(None, "--project", "-p", help="Project root directory"),
     load_session: Optional[str] = typer.Option(None, "--load", "-l", help="Load a saved session"),
     ask_reads: bool = typer.Option(False, "--ask-reads", help="Ask before read-only tools too"),
+    no_thinking: bool = typer.Option(False, "--no-thinking", help="Hide streamed model reasoning"),
+    continue_session: bool = typer.Option(False, "--continue", "-c", help="Resume this project's most recent session"),
+    show_history: bool = typer.Option(False, "--history", help="Pick a previous session to resume"),
 ):
     """Start an interactive chat session with the agent."""
-    console.print(Panel.fit(
-        "[bold cyan]Toku[/bold cyan] - Terminal Coding Agent\n"
-        "[dim]Type / for commands, @ for files (Tab also completes)[/dim]\n"
-        "[dim]Read-only tools run without asking; edits and commands need approval[/dim]\n"
-        "[dim]/help for commands, exit or Ctrl+C to quit[/dim]",
-        border_style="cyan",
-    ))
+    thinking = not no_thinking and os.getenv("TOKU_THINKING", "1").lower() not in (
+        "0",
+        "false",
+        "no",
+    )
+    ui = AgentUI(console, thinking=thinking)
+    autosave = os.getenv("TOKU_AUTOSAVE", "1").lower() not in ("0", "false", "no")
+    resumed = False
+    notice = ""
 
     try:
-        agent = Agent(project_root=project_root, approve_reads=ask_reads)
-        if load_session:
-            if agent.load_session(load_session):
-                console.print(f"[green]Loaded session:[/green] {load_session}")
-            else:
-                console.print(f"[red]Failed to load session:[/red] {load_session}")
+        agent = Agent(
+            project_root=project_root,
+            approve_reads=ask_reads,
+            ui=ui,
+            autosave=autosave,
+        )
     except Exception as e:
         console.print(f"[bold red]Error initializing agent:[/bold red] {e}")
         console.print("[yellow]Make sure you have set LLM_API_KEY in your .env file[/yellow]")
         raise typer.Exit(1)
 
-    session = _make_session(agent.tools.project_root)
+    _print_banner(agent)
+
+    if load_session:
+        if agent.load_session(load_session):
+            resumed = True
+        else:
+            notice = f"Failed to load session: {load_session}"
+    elif show_history:
+        chosen = _choose_session(agent)
+        if chosen and agent.load_session(chosen):
+            resumed = True
+        elif chosen:
+            notice = f"Could not load session: {chosen}"
+    elif continue_session:
+        chosen = agent.latest_session()
+        if chosen and agent.load_session(chosen):
+            resumed = True
+        else:
+            notice = "No previous session to resume for this project."
+
+    if notice:
+        console.print(f"[yellow]{notice}[/yellow]")
+    if resumed:
+        _replay_session(agent)
+    session = _make_session(agent.tools.project_root, _toolbar(agent))
 
     try:
         while True:
             try:
                 if session is not None:
-                    user_input = session.prompt("\nYou: ")
+                    user_input = session.prompt(PROMPT)
                 else:
                     user_input = input("\nYou: ")
             except KeyboardInterrupt:
@@ -370,42 +590,34 @@ def chat(
                 names = ", ".join(path for path, _ in attachments)
                 console.print(f"[dim]Attached: {names}[/dim]")
 
-            console.print("[bold blue]Agent[/bold blue] is thinking...", style="dim")
-
-            # Stream tokens as they arrive so long answers never look frozen.
-            # No live spinner: it would redraw over approval prompts.
-            streamed = {"started": False}
-
-            def on_text(chunk: str, _streamed=streamed) -> None:
-                if not _streamed["started"]:
-                    console.print("\n[bold blue]Agent[/bold blue]")
-                    _streamed["started"] = True
-                console.print(chunk, end="", markup=False, highlight=False)
-
+            ui.streamed = False
             try:
                 response = agent.chat(
                     user_input,
                     auto_approve=auto_approve,
                     attachments=attachments,
-                    stream_callback=on_text,
                 )
             except KeyboardInterrupt:
+                ui.stop_live()
                 console.print("\n[dim]Cancelled.[/dim]")
                 continue
 
-            if streamed["started"]:
-                console.print()
+            ui.finish()
+            if response.startswith("Error:"):
+                # An error after partial streaming still needs to be reported.
+                console.print(f"[red]{response}[/red]")
+            elif ui.streamed:
+                # Already rendered while streaming.
+                pass
             elif response == "Cancelled.":
                 console.print("[dim]Cancelled.[/dim]")
-            elif response and response != "Done.":
-                console.print(Panel(
-                    Markdown(response),
-                    border_style="blue",
-                    title="[bold blue]Agent[/bold blue]",
-                    padding=(1, 2),
-                ))
             elif response == "Done.":
                 console.print("[dim]Task completed.[/dim]")
+            elif response:
+                console.print()
+                console.print(Text("\u25cf Toku", style="bold cyan"))
+                console.print(Markdown(response))
+                console.print()
     finally:
         agent.mcp.close_all()
 
