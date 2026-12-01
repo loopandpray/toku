@@ -71,9 +71,18 @@ def test_boundary_force_splits_a_very_long_block():
 
 
 def test_format_tool_call_prefers_paths_and_commands():
-    assert format_tool_call("read_file", {"path": "src/toku/ui.py"}) == "read_file(src/toku/ui.py)"
-    assert format_tool_call("run_command", {"command": "pytest -q"}) == "run_command(pytest -q)"
-    assert format_tool_call("get_project_info", {}) == "get_project_info()"
+    assert format_tool_call("read_file", {"path": "src/toku/ui.py"}).plain == "◇ Read  src/toku/ui.py"
+    assert format_tool_call("run_command", {"command": "pytest -q"}).plain == "◇ Run  pytest -q"
+    assert format_tool_call("get_project_info", {}).plain == "◇ Inspect project"
+
+
+def test_redirected_stream_separates_answer_and_tool_output():
+    ui, console = make_ui()
+    ui.text_delta("checking")
+    ui.tool_start("read_file", {"path": "[notes].txt"})
+    ui.tool_end("read_file", False, "file missing", 0.2)
+    assert "checking\n◇ Read  [notes].txt\n" in output(console)
+    assert "× file missing" in output(console)
 
 
 def test_summarize_result_covers_common_shapes():

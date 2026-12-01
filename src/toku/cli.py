@@ -10,6 +10,7 @@ from typing import List, Optional, Tuple
 
 import typer
 from rich.console import Console, Group
+from rich import box
 from rich.prompt import Prompt
 from rich.markdown import Markdown
 from rich.panel import Panel
@@ -27,16 +28,16 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 from prompt_toolkit import PromptSession
+from prompt_toolkit.application import get_app
 from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.history import FileHistory
-from prompt_toolkit.styles import Style
 
 from .agent import Agent
-from .mcp import TOOL_PREFIX
 from .permissions import PathPermissionError, PermissionManager
 from .select import SelectorUnavailable, select_option
 from .ui import AgentUI
+from .theme import ACCENT, INPUT_STYLE, assistant_label
 
 app = typer.Typer(
     name="toku",
@@ -59,14 +60,13 @@ SLASH_COMMANDS = {
     "/exit": "Exit the agent",
 }
 
-SESSION_STYLE = Style.from_dict({
-    "prompt": "bold ansibrightcyan",
-    "bottom-toolbar": "bg:#262626 #909090",
-})
-PROMPT = FormattedText([("class:prompt", "\u276f ")])
-
 MENTION_RE = re.compile(r"@([^\s@]+)")
 MAX_ATTACHMENT_BYTES = 200_000
+
+
+def _input_prompt() -> FormattedText:
+    width = min(88, get_app().output.get_size().columns - 1)
+    return FormattedText([("class:rule", "─" * width + "\n"), ("class:prompt", "❯ ")])
 
 
 class TokuCompleter(Completer):
@@ -171,7 +171,7 @@ def extract_attachments(
 
 def _make_session(project_root: Path, toolbar=None) -> Optional[PromptSession]:
     """Build a REPL prompt with history and completion, or None without a TTY."""
-    if not sys.stdin.isatty():
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
         return None
 
     history_dir = Path.home() / ".toku"
@@ -182,8 +182,8 @@ def _make_session(project_root: Path, toolbar=None) -> Optional[PromptSession]:
             history=FileHistory(str(history_dir / "history")),
             # Open the menu as soon as "/" or "@" is typed, not just on Tab.
             complete_while_typing=True,
-            reserve_space_for_menu=8,
-            style=SESSION_STYLE,
+            reserve_space_for_menu=4,
+            style=INPUT_STYLE,
             bottom_toolbar=toolbar,
         )
     except Exception:
@@ -191,45 +191,62 @@ def _make_session(project_root: Path, toolbar=None) -> Optional[PromptSession]:
         return None
 
 
-def _print_banner(agent: Agent) -> None:
+def _approval_mode(agent: Agent, auto_approve: bool) -> str:
+    if auto_approve or agent.allow_all_tools:
+        return "Auto-approve"
+    if agent.session_approved:
+        return "Session approvals"
+    return "Ask for all tools" if agent.approve_reads else "Ask before edits & commands"
+
+
+def _print_banner(agent: Agent, auto_approve: bool = False) -> None:
     from . import __version__
 
-    brand = Text.assemble(
-        ("\u25cf ", "bold cyan"), ("Toku", "bold cyan"), (f"  v{__version__}", "dim")
-    )
-    context = Text.assemble(
-        (agent.llm.model, "cyan"),
-        ("  \u00b7  ", "dim"),
-        (str(agent.tools.project_root), "dim"),
-    )
-    hints = Text.assemble(
-        ("/", "bold"), (" commands   ", "dim"),
-        ("@", "bold"), (" files   ", "dim"),
-        ("Ctrl+C", "bold"), (" cancels", "dim"),
-    )
+    width = min(88, console.width)
+    wide = width >= 56
+    grid = Table.grid(padding=(0, 2), pad_edge=False)
+    if wide:
+        grid.add_column(width=7)
+    grid.add_column(style="dim")
+    grid.add_column(overflow="fold")
+    for mark, key, value in (
+        ("▀█████▀", "Project", str(agent.tools.project_root)),
+        ("  ███", "Model", agent.llm.model),
+        ("  ▀▀▀", "Tools", _approval_mode(agent, auto_approve)),
+    ):
+        cells = [Text(key), Text(value)]
+        if wide:
+            cells.insert(0, Text(mark, style=ACCENT))
+        grid.add_row(*cells)
+    brand = Text.assemble(("Toku ", f"bold {ACCENT}"), (f"v{__version__}", "dim"))
     console.print()
-    console.print(
-        Panel(
-            Group(brand, context, Text(""), hints),
-            border_style="bright_black",
-            padding=(0, 2),
-            expand=False,
-        )
-    )
+    console.print(Panel(grid, title=brand, title_align="left", width=width,
+                        border_style=ACCENT, padding=(1, 2) if wide else (0, 1)))
+    hints = Text.assemble(("  /", "bold"), (" commands   ", "dim"), ("@", "bold"),
+                          (" attach file" if wide else " files", "dim"))
+    if width >= 36:
+        hints.append("   Ctrl+C", style="bold")
+        hints.append(" cancel", style="dim")
+    console.print(hints)
 
 
-def _toolbar(agent: Agent):
+def _toolbar(agent: Agent, auto_approve: bool = False):
     def render():
-        state = "on" if agent.ui.thinking else "off"
-        label = agent.session_title or agent.tools.project_root.name
-        if len(label) > 36:
-            label = label[:33] + "..."
-        return FormattedText([
-            ("class:bottom-toolbar", f" {agent.llm.model} "),
-            ("class:bottom-toolbar", f"\u00b7 {label} "),
-            ("class:bottom-toolbar", f"\u00b7 think {state} "),
-            ("class:bottom-toolbar", "\u00b7 / commands  @ files "),
-        ])
+        width = get_app().output.get_size().columns
+        mode = _approval_mode(agent, auto_approve)
+        mode_label = Text(" " + mode)
+        mode_label.truncate(max(0, width - 1), overflow="ellipsis")
+        line = FormattedText([("class:toolbar-mode", mode_label.plain)])
+        used = mode_label.cell_len
+        for value in (agent.session_title or agent.tools.project_root.name, agent.llm.model,
+                      "think on" if agent.ui.thinking else "think off"):
+            label = Text(value.splitlines()[0] if value else "")
+            label.truncate(30, overflow="ellipsis")
+            length = label.cell_len + 3
+            if label.plain and used + length < width:
+                line.extend([("class:toolbar-muted", " · "), ("", label.plain)])
+                used += length
+        return line
 
     return render
 
@@ -245,17 +262,21 @@ def _session_turns(agent: Agent) -> int:
     return sum(1 for m in agent.messages if m.get("role") == "user")
 
 
+def _section_table(title: str, *, headers: bool = False) -> Table:
+    return Table(title=Text(title, style=f"bold {ACCENT}"), title_justify="left", box=box.SIMPLE,
+                 show_header=headers, header_style="dim", pad_edge=False, padding=(0, 1))
+
+
 def _replay_session(agent: Agent) -> None:
     """Print the restored conversation so the user can see where it left off."""
     title = agent.session_title or agent.session_name
     console.print()
     console.print(
         Panel(
-            f"[bold]{title}[/bold]\n"
-            f"[dim]{agent.session_name} \u00b7 {_session_turns(agent)} turns \u00b7 "
-            f"{len(agent.messages)} messages[/dim]",
-            border_style="bright_black",
-            title="[bold]Session[/bold]",
+            Group(Text(title, style="bold"), Text(f"{agent.session_name} · {_session_turns(agent)} turns · "
+                                                  f"{len(agent.messages)} messages", style="dim")),
+            border_style=ACCENT,
+            title="Resumed session", title_align="left",
             padding=(0, 2),
             expand=False,
         )
@@ -268,7 +289,7 @@ def _replay_session(agent: Agent) -> None:
             console.print()
             console.print(Text(f"\u276f {content}", style="bold"))
         elif role == "assistant" and content.strip():
-            console.print(Text("\u25cf Toku", style="bold cyan"))
+            console.print(assistant_label())
             if len(content) > 2000:
                 console.print(Markdown(content[:2000]))
                 console.print("[dim]\u2026 truncated[/dim]")
@@ -300,11 +321,11 @@ def _choose_session(agent: Agent) -> Optional[str]:
         else:
             return selected
 
-    table = Table(title="Session history")
+    table = _section_table("Session history", headers=True)
     table.add_column("#", justify="right")
     table.add_column("Session")
     for index, label in enumerate(labels, start=1):
-        table.add_row(str(index), label)
+        table.add_row(str(index), Text(label))
     console.print(table)
 
     try:
@@ -322,21 +343,16 @@ def _choose_session(agent: Agent) -> Optional[str]:
 def _print_mcp_status(agent: Agent) -> None:
     manager = agent.mcp
     if not manager.configs:
-        console.print(Panel(
-            "No MCP servers configured.\n\n"
-            "Add servers to [cyan]<project>/.toku/mcp.json[/cyan] or "
-            "[cyan]~/.toku/mcp.json[/cyan]:\n\n"
-            '{\n  "mcpServers": {\n    "filesystem": {\n'
-            '      "command": "npx",\n'
-            '      "args": ["-y", "@modelcontextprotocol/server-filesystem", "."]\n'
-            "    }\n  }\n}",
-            title="MCP",
-            border_style="cyan",
-        ))
+        console.print(Text("MCP servers", style=f"bold {ACCENT}"))
+        console.print("No servers configured. Add a server to .toku/mcp.json in this project "
+                      "or ~/.toku/mcp.json for all projects.")
+        console.print(Syntax('{\n  "mcpServers": {\n    "filesystem": {\n      "command": "npx",\n'
+                             '      "args": ["-y", "@modelcontextprotocol/server-filesystem", "."]\n'
+                             '    }\n  }\n}', "json", theme="ansi_dark", background_color="default", word_wrap=True))
         return
 
     manager.start_all()
-    table = Table(title="MCP servers")
+    table = _section_table("MCP servers", headers=True)
     table.add_column("Server")
     table.add_column("Status")
     table.add_column("Tools")
@@ -346,12 +362,12 @@ def _print_mcp_status(agent: Agent) -> None:
             status = "[green]connected[/green]"
             tools = str(len(manager.clients[name].tools))
         elif name in manager.errors:
-            status = f"[red]{manager.errors[name]}[/red]"
+            status = Text(manager.errors[name], style="red")
             tools = "-"
         else:
             status = "[yellow]not started[/yellow]"
             tools = "-"
-        table.add_row(name, status, tools)
+        table.add_row(Text(name), status, tools)
 
     console.print(table)
     tool_names = [tool.full_name for tool in manager.tools()]
@@ -367,17 +383,13 @@ def _run_slash_command(agent: Agent, command: str) -> bool:
     argument = parts[1].strip() if len(parts) > 1 else ""
 
     if name == "/help":
-        rows = "\n".join(f"  [cyan]{cmd}[/cyan] - {desc}" for cmd, desc in SLASH_COMMANDS.items())
-        console.print(Panel(
-            "[bold]Commands[/bold]\n"
-            f"{rows}\n\n"
-            "[bold]Tips[/bold]\n"
-            "  Type / for the command menu and @ for file paths (Tab also completes)\n"
-            "  @path/to/file attaches that file to your message\n"
-            "  Read-only tools run without asking; edits and commands need approval\n"
-            "  /think toggles streamed model reasoning",
-            border_style="cyan",
-        ))
+        table = _section_table("Commands")
+        table.add_column(style="bold", no_wrap=True)
+        table.add_column()
+        for cmd, desc in SLASH_COMMANDS.items():
+            table.add_row(cmd, desc)
+        console.print(table)
+        console.print(Text("Type / for commands or @ to attach a file. Tab completes either.", style="dim"))
     elif name == "/clear":
         previous = agent.clear_history()
         console.print("[dim]History cleared; started a new session[/dim]")
@@ -406,14 +418,16 @@ def _run_slash_command(agent: Agent, command: str) -> bool:
             if not sessions:
                 console.print("[dim]No saved sessions[/dim]")
             else:
-                table = Table(title="Saved Sessions")
+                table = _section_table("Saved sessions", headers=True)
                 table.add_column("Session")
                 table.add_column("Messages", justify="right")
                 table.add_column("Last used")
                 for session in sessions:
-                    marker = " [dim](current)[/dim]" if session["name"] == agent.session_name else ""
+                    title = Text(session["title"])
+                    if session["name"] == agent.session_name:
+                        title.append("  current", style=ACCENT)
                     table.add_row(
-                        session["title"] + marker,
+                        title,
                         str(session["messages"]),
                         _format_when(session["timestamp"]),
                     )
@@ -430,20 +444,20 @@ def _run_slash_command(agent: Agent, command: str) -> bool:
             console.print(f"[red]Could not load session:[/red] {chosen}")
     elif name == "/status":
         status = agent.get_status()
-        console.print(Panel(
-            f"[bold]Messages:[/bold] {status['messages']}\n"
-            f"[bold]Total tokens:[/bold] {status['total_tokens']}\n"
-            f"[bold]Model:[/bold] {status['model']}\n"
-            f"[bold]Project root:[/bold] {status['project_root']}\n"
-            f"[bold]MCP servers:[/bold] {len(agent.mcp.clients)} connected"
-            f" / {len(agent.mcp.configs)} configured\n"
-            f"[bold]Streaming:[/bold] {'on' if status['streaming'] else 'off'}\n"
-            f"[bold]Thinking:[/bold] {'on' if status['thinking'] else 'off'}\n"
-            f"[bold]Session:[/bold] {status['session_title'] or status['session']}\n"
-            f"[dim]{status['session_file']}[/dim]",
-            title="Agent Status",
-            border_style="cyan",
-        ))
+        table = _section_table("Session status")
+        table.add_column(style="dim", no_wrap=True)
+        table.add_column(overflow="fold")
+        for label, value in (
+            ("Session", status["session_title"] or status["session"]),
+            ("Project", status["project_root"]), ("Model", status["model"]),
+            ("Messages", f"{status['messages']:,}"), ("Tokens", f"{status['total_tokens']:,}"),
+            ("Display", f"Streaming {'on' if status['streaming'] else 'off'} · "
+                        f"thinking {'on' if status['thinking'] else 'off'}"),
+            ("MCP", f"{len(agent.mcp.clients)} connected / {len(agent.mcp.configs)} configured"),
+            ("Saved to", status["session_file"]),
+        ):
+            table.add_row(label, Text(str(value)))
+        console.print(table)
     elif name == "/compact":
         console.print("[dim]Compacting conversation...[/dim]")
         try:
@@ -531,7 +545,7 @@ def chat(
         console.print("[yellow]Make sure you have set LLM_API_KEY in your .env file[/yellow]")
         raise typer.Exit(1)
 
-    _print_banner(agent)
+    _print_banner(agent, auto_approve)
 
     if load_session:
         if agent.load_session(load_session):
@@ -555,13 +569,13 @@ def chat(
         console.print(f"[yellow]{notice}[/yellow]")
     if resumed:
         _replay_session(agent)
-    session = _make_session(agent.tools.project_root, _toolbar(agent))
+    session = _make_session(agent.tools.project_root, _toolbar(agent, auto_approve))
 
     try:
         while True:
             try:
                 if session is not None:
-                    user_input = session.prompt(PROMPT)
+                    user_input = session.prompt(_input_prompt)
                 else:
                     user_input = input("\nYou: ")
             except KeyboardInterrupt:
@@ -618,7 +632,7 @@ def chat(
                 console.print("[dim]Task completed.[/dim]")
             elif response:
                 console.print()
-                console.print(Text("\u25cf Toku", style="bold cyan"))
+                console.print(assistant_label())
                 console.print(Markdown(response))
                 console.print()
     finally:

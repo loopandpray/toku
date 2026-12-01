@@ -85,3 +85,33 @@ def test_extract_attachments_warns_on_missing_file(tmp_path):
     attachments, warnings = extract_attachments("see @missing.py", tmp_path)
     assert attachments == []
     assert warnings and "missing.py" in warnings[0]
+
+
+def test_workspace_header_and_toolbar_at_different_widths(monkeypatch):
+    import io
+    from pathlib import Path
+    from types import SimpleNamespace
+    from rich.cells import cell_len
+    from rich.console import Console
+    from toku import cli
+
+    agent = SimpleNamespace(
+        llm=SimpleNamespace(model="[model]"), tools=SimpleNamespace(project_root=Path("workspace")),
+        ui=SimpleNamespace(thinking=True), session_title="Session title", allow_all_tools=True,
+    )
+    for width in (42, 88):
+        screen = io.StringIO()
+        monkeypatch.setattr(cli, "console", Console(file=screen, width=width))
+        output = SimpleNamespace(get_size=lambda: SimpleNamespace(columns=width))
+        monkeypatch.setattr(cli, "get_app", lambda: SimpleNamespace(output=output))
+        cli._print_banner(agent)
+        lines = screen.getvalue().splitlines()
+        assert all(cell_len(line) <= width for line in lines)
+        assert "Ctrl+C cancel" in lines[-1]
+        assert "[model]" in screen.getvalue()
+        assert ("▀█████▀" in screen.getvalue()) == (width >= 56)
+        toolbar = "".join(text for _, text in cli._toolbar(agent)())
+        assert toolbar.startswith(" Auto-approve")
+        assert cell_len(toolbar) < width
+        if width == 88:
+            assert "Session title" in toolbar and "think on" in toolbar

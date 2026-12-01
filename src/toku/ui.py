@@ -9,11 +9,15 @@ import json
 import time
 from typing import Any, Dict, Optional
 
-from rich.console import Console
+from rich.console import Console, Group
 from rich.live import Live
 from rich.markdown import Markdown
+from rich.panel import Panel
 from rich.spinner import Spinner
+from rich.syntax import Syntax
 from rich.text import Text
+
+from .theme import ACCENT, SUCCESS, assistant_label
 
 # A live region taller than this is force-flushed so it can never outgrow the
 # screen and hide the tail of the answer.
@@ -62,7 +66,7 @@ class AgentUI:
         """Show a spinner with ``label`` until the next output replaces it."""
         if not self.console.is_terminal:
             return
-        spinner = Spinner("dots", text=Text(f" {label}", style="dim"))
+        spinner = Spinner("dots", style=ACCENT, text=Text(f" {label}", style="dim"))
         if self._mode == "status" and self._live is not None:
             self._live.update(spinner)
             return
@@ -101,7 +105,7 @@ class AgentUI:
     def _reasoning_view(self) -> Text:
         lines = self._reasoning.splitlines()[-MAX_LIVE_LINES:]
         text = Text()
-        text.append("✻ thinking\n", style="dim cyan")
+        text.append("◇ Thinking\n", style=ACCENT)
         text.append("\n".join(lines), style="dim italic")
         return text
 
@@ -112,8 +116,10 @@ class AgentUI:
         if self.reasoning_shown and self.console.is_terminal:
             elapsed = max(0.0, time.time() - self._reasoning_started)
             self.console.print(
-                Text(f"✻ thought for {elapsed:.1f}s", style="dim"),
+                Text(f"◇ thought for {elapsed:.1f}s", style="dim"),
             )
+        elif not self.console.is_terminal and not self._reasoning.endswith("\n"):
+            self.console.print()
         self._reasoning = ""
         # Leave reasoning mode so finish() cannot print the summary twice.
         self._mode = None
@@ -133,7 +139,7 @@ class AgentUI:
             self.answer = ""
             self.streamed = True
             self.console.print()
-            self.console.print(Text("● Toku", style="bold cyan"))
+            self.console.print(assistant_label())
             if self.console.is_terminal:
                 self._start_live(Text(""))
 
@@ -196,31 +202,58 @@ class AgentUI:
                 self.console.print(Markdown(self._pending))
             self._pending = ""
             self._mode = None
-            if self.console.is_terminal:
+            if self.console.is_terminal or not self.answer.endswith("\n"):
                 self.console.print()
         self.stop_live()
         return self.answer
 
     # -------------------------------------------------------------------- tools
 
+    def approval_preview(self, name: str, arguments: Dict[str, Any]) -> None:
+        """Show the exact shell arguments before the approval selector opens."""
+        if name in {"run_command", "run_tests"}:
+            key = "command" if name == "run_command" else "test_command"
+            command = arguments.get(key, "pytest" if name == "run_tests" else None)
+            literal = command if isinstance(command, str) and command.isprintable() else json.dumps(command)
+            content = Text(literal, overflow="fold")
+            if "timeout" in arguments:
+                content.append(f"\nTimeout  {json.dumps(arguments['timeout'])}s", style="dim")
+        elif name == "edit_file" and isinstance(arguments.get("content"), str):
+            path = str(arguments.get("path", ""))
+            source = arguments["content"]
+            code = Syntax(source[:500], Syntax.guess_lexer(path), theme="ansi_dark",
+                          background_color="default", word_wrap=True)
+            parts = [Text(path, style="bold"), code]
+            if len(source) > 500:
+                parts.append(Text(f"Previewing 500 of {len(source):,} characters", style="dim"))
+            content = Group(*parts)
+        else:
+            content = Text(compact_json(arguments), overflow="fold")
+        self.print(Panel(content, title=Text("Approval required", style="bold"),
+                         title_align="left", subtitle=Text(name), subtitle_align="right",
+                         border_style=ACCENT, padding=(0, 1)))
+
     def tool_start(self, name: str, arguments: Dict[str, Any]) -> None:
         """Announce a tool call before it runs."""
         self.finish()
-        self.print(Text(f"⏺ {format_tool_call(name, arguments)}", style="bold"))
+        self.print(format_tool_call(name, arguments))
         self.status(f"running {name}")
 
     def tool_end(self, name: str, ok: bool, detail: str, elapsed: float) -> None:
         """Report the outcome of a tool call."""
         self.stop_live()
-        if ok:
-            self.console.print(Text(f"  ⎿  {detail} · {elapsed:.1f}s", style="dim"))
-        else:
-            self.console.print(Text(f"  ⎿  {detail}", style="red"))
+        self.console.print(Text.assemble(("  └ ", "dim"), ("✓ " if ok else "× ", SUCCESS if ok else "red"),
+                                         (detail, "dim" if ok else "red"), (f"  {elapsed:.1f}s", "dim")))
 
 
-def format_tool_call(name: str, arguments: Dict[str, Any]) -> str:
-    """One-line rendering of a tool call, e.g. read_file(src/toku/ui.py)."""
-    for key in ("path", "command", "query", "test_command", "files"):
+def format_tool_call(name: str, arguments: Dict[str, Any]) -> Text:
+    """Render the action first, followed by its target."""
+    labels = {"read_file": "Read", "edit_file": "Edit", "list_files": "List files",
+              "search_code": "Search", "find_symbols": "Find symbols", "get_context": "Read context",
+              "find_relevant_files": "Find files", "get_project_info": "Inspect project",
+              "run_command": "Run", "run_tests": "Test"}
+    line = Text.assemble(("◇ ", ACCENT), (labels.get(name, name), "bold"))
+    for key in ("command", "test_command", "query", "path", "files"):
         if key in arguments:
             value = arguments[key]
             if isinstance(value, (list, tuple)):
@@ -228,8 +261,9 @@ def format_tool_call(name: str, arguments: Dict[str, Any]) -> str:
             label = str(value).replace("\n", " ").strip()
             if len(label) > 70:
                 label = label[:67] + "..."
-            return f"{name}({label})"
-    return f"{name}()"
+            line.append("  " + label, style="dim")
+            break
+    return line
 
 
 def summarize_result(result: Any) -> str:

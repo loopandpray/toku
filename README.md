@@ -95,7 +95,7 @@ To pick a conversation back up:
 - `/history` does the same from inside a session; `/sessions` just lists them.
 - `-l/--load NAME` opens a specific session by name.
 
-Whenever a session is restored, Toku prints which session it is and replays the stored user and assistant messages, so you can see exactly where the conversation stands. `/status` shows the active session title and file, and the bottom status bar shows the session title.
+When you restore a session, Toku shows its title and replays the stored conversation. The prompt toolbar shows the active approval mode and, where space permits, the session title, model and thinking setting. Use `/status` for the full session details.
 
 - `/clear` starts a new session; the old transcript stays on disk as history.
 - `/save [name]` creates an extra named snapshot; input history lives in `~/.toku/history`.
@@ -110,9 +110,9 @@ Compaction also runs automatically before a turn when the transcript passes `LLM
 
 ### Reasoning and streaming
 
-When the provider sends reasoning tokens (`reasoning_content` or `reasoning` deltas), Toku streams them under a dim `✻ thinking` line and collapses the block to `✻ thought for N.Ns` when the answer starts. Answers themselves stream as formatted Markdown: finished paragraphs and code blocks are printed once to the scrollback while only the unfinished block is redrawn, so nothing is duplicated and long answers never look frozen.
+When the provider sends reasoning tokens (`reasoning_content` or `reasoning` deltas), Toku shows them under `◇ Thinking` and collapses the block to its elapsed time when the answer starts. Answers stream as formatted Markdown. Finished paragraphs and code blocks stay in scrollback while the next block is being written.
 
-Reasoning display is off-by-default only if you ask for it: toggle it in a session with `/think`, start with `--no-thinking`, or set `TOKU_THINKING=0`. The bottom status line always shows the current `think on|off` state.
+Reasoning display is on by default. Toggle it in a session with `/think`, start with `--no-thinking`, or set `TOKU_THINKING=0`.
 
 ### Completion and file tagging
 

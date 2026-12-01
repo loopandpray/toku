@@ -13,19 +13,12 @@ from prompt_toolkit.application import Application
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.layout import Layout, Window
 from prompt_toolkit.layout.controls import FormattedTextControl
-from prompt_toolkit.styles import Style
+from .theme import INPUT_STYLE
 
 
 class SelectorUnavailable(Exception):
     """Raised when no interactive selector can run (no TTY, dumb terminal)."""
 
-
-STYLE = Style.from_dict({
-    "title": "bold ansibrightcyan",
-    "option": "",
-    "selected": "bg:#1f6f8b #ffffff",
-    "hint": "#808080",
-})
 
 HINT = "↑/↓ move · Enter select · Esc cancel"
 
@@ -100,7 +93,7 @@ def run_menu(
     app = Application(
         layout=Layout(Window(control, dont_extend_height=True)),
         key_bindings=bindings,
-        style=STYLE,
+        style=INPUT_STYLE,
         full_screen=False,
         erase_when_done=True,
         mouse_support=False,

@@ -11,14 +11,13 @@ from datetime import datetime
 
 from rich.console import Console
 from rich.prompt import Confirm, Prompt
-from rich.syntax import Syntax
 from rich.text import Text
 
 from .llm import LLMClient, LLMError
 from .mcp import MCPManager, MCPServerConfig
 from .select import SelectorUnavailable, select_option
 from .tools import Tools
-from .ui import AgentUI, compact_json, tool_detail
+from .ui import AgentUI, tool_detail
 
 BASE_SYSTEM_PROMPT = """You are Toku, a terminal-based coding agent working inside a user's project.
 
@@ -543,22 +542,7 @@ class Agent:
                     arguments = {}
 
                 if self._needs_approval(tool_name, auto_approve):
-                    self.ui.print(f"\n[bold yellow]Tool request:[/bold yellow] {tool_name}")
-                    if tool_name in {"run_command", "run_tests"}:
-                        preview_args = dict(arguments)
-                        if tool_name == "run_tests":
-                            preview_args.setdefault("test_command", "pytest")
-                        self.ui.print(Text(json.dumps(preview_args), overflow="fold"))
-                    else:
-                        self.ui.print(f"[dim]Arguments:[/dim] {compact_json(arguments)}")
-
-                    if tool_name == "edit_file" and "content" in arguments:
-                        new_content = arguments["content"]
-                        self.ui.print(f"\n[bold]Proposed contents of {arguments.get('path')}:[/bold]")
-                        preview = new_content[:500]
-                        if len(new_content) > 500:
-                            preview += "\n... (truncated)"
-                        self.ui.print(Syntax(preview, "python", theme="monokai"))
+                    self.ui.approval_preview(tool_name, arguments)
 
                     try:
                         decision = self._ask_approval(tool_name)
@@ -592,7 +576,8 @@ class Agent:
                     result_str = json.dumps(result, indent=2) if isinstance(result, (dict, list)) else str(result)
                     self.add_message("tool", result_str, tool_call_id=tool_call["id"])
                     self.ui.tool_end(
-                        tool_name, True, tool_detail(result), time.monotonic() - started
+                        tool_name, not (isinstance(result, dict) and result.get("success") is False),
+                        tool_detail(result), time.monotonic() - started
                     )
                 except KeyboardInterrupt:
                     # Interrupting a tool should abort the task, not the session.
