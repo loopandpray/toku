@@ -75,7 +75,7 @@ class Agent:
         # Share one console so prompts and streamed output stay in sync.
         self.console = self.ui.console
         self.messages: List[Dict[str, Any]] = []
-        self.max_iterations = 10
+        self.max_iterations = 100
         self.session_dir = Path(session_dir) if session_dir else Path.home() / '.toku' / 'sessions'
         self.session_dir.mkdir(parents=True, exist_ok=True)
         # Every launch starts a new session; it is saved after each turn.

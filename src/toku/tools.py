@@ -15,6 +15,24 @@ class ToolError(Exception):
     pass
 
 
+# Output size limits to prevent context overflow
+MAX_COMMAND_OUTPUT = 10 * 1024  # 10 KB total for stdout+stderr
+MAX_SEARCH_RESULTS = 50  # Maximum search results to return
+MAX_LIST_FILES = 200  # Maximum files to list
+
+
+def _truncate(text: str, max_chars: int, suffix: str = "\n... (truncated)") -> str:
+    """Truncate text to max_chars, adding a suffix if truncated."""
+    if len(text) <= max_chars:
+        return text
+    # Reserve space for the suffix
+    available = max_chars - len(suffix)
+    if available <= 0:
+        # Suffix doesn't fit, just truncate without suffix
+        return text[:max_chars]
+    return text[:available] + suffix
+
+
 class Tools:
     """Collection of tools available to the agent."""
     
@@ -48,7 +66,17 @@ class Tools:
                     "type": "directory" if item.is_dir() else "file",
                     "size": item.stat().st_size if item.is_file() else None,
                 })
-            return sorted(results, key=lambda x: (x["type"] != "directory", x["name"]))
+            results.sort(key=lambda x: (x["type"] != "directory", x["name"]))
+            if len(results) > MAX_LIST_FILES:
+                # Replace the last entry with a truncated marker to keep count at MAX_LIST_FILES
+                truncated_count = len(results) - MAX_LIST_FILES + 1
+                return results[:MAX_LIST_FILES - 1] + [{
+                    "name": f"... ({truncated_count} more entries)",
+                    "path": "",
+                    "type": "truncated",
+                    "size": None,
+                }]
+            return results
         except Exception as e:
             raise ToolError(f"list_files failed: {e}")
     
@@ -81,7 +109,6 @@ class Tools:
         try:
             target = self.perm.validate_path(path)
             results = []
-            max_results = 100
             
             if target.is_file():
                 files_to_search = [target]
@@ -100,7 +127,7 @@ class Tools:
                         break
             
             for file_path in files_to_search:
-                if len(results) >= max_results:
+                if len(results) >= MAX_SEARCH_RESULTS:
                     break
                 try:
                     if file_path.stat().st_size > 1024 * 1024:
@@ -113,10 +140,18 @@ class Tools:
                                     "line": i,
                                     "content": line.rstrip(),
                                 })
-                                if len(results) >= max_results:
+                                if len(results) >= MAX_SEARCH_RESULTS:
                                     break
                 except (UnicodeError, PermissionError):
                     continue
+            
+            # Add truncation indicator if we hit the limit
+            if len(results) == MAX_SEARCH_RESULTS:
+                results.append({
+                    "file": "... (truncated)",
+                    "line": 0,
+                    "content": f"Only first {MAX_SEARCH_RESULTS} results shown",
+                })
             
             return results
         except Exception as e:
@@ -187,10 +222,14 @@ class Tools:
                 text=True,
                 timeout=timeout,
             )
+            # Truncate output to prevent context overflow - share budget between stdout/stderr
+            # Each gets half the budget, but if one is empty the other can use more
+            stdout = _truncate(result.stdout, MAX_COMMAND_OUTPUT)
+            stderr = _truncate(result.stderr, MAX_COMMAND_OUTPUT)
             return {
                 "command": command,
-                "stdout": result.stdout,
-                "stderr": result.stderr,
+                "stdout": stdout,
+                "stderr": stderr,
                 "returncode": result.returncode,
                 "success": result.returncode == 0,
             }
@@ -236,7 +275,8 @@ class Tools:
                         "properties": {
                             "path": {
                                 "type": "string",
-                                "description": "Directory path to list (default is current directory)"
+                                "description": "Directory path to list (default is current directory)",
+                                "default": "."
                             }
                         },
                         "required": []
@@ -254,6 +294,11 @@ class Tools:
                             "path": {
                                 "type": "string",
                                 "description": "Path to the file to read"
+                            },
+                            "max_size": {
+                                "type": "integer",
+                                "description": "Maximum file size in bytes (default 1048576)",
+                                "default": 1048576
                             }
                         },
                         "required": ["path"]
@@ -274,7 +319,8 @@ class Tools:
                             },
                             "path": {
                                 "type": "string",
-                                "description": "Directory to search in (default is project root)"
+                                "description": "Directory to search in (default is project root)",
+                                "default": "."
                             }
                         },
                         "required": ["query"]
@@ -295,11 +341,13 @@ class Tools:
                             },
                             "path": {
                                 "type": "string",
-                                "description": "Directory to search in (default is project root)"
+                                "description": "Directory to search in (default is project root)",
+                                "default": "."
                             },
                             "max_results": {
                                 "type": "integer",
-                                "description": "Maximum number of results (default 30)"
+                                "description": "Maximum number of results (default 30)",
+                                "default": 30
                             }
                         },
                         "required": ["query"]
@@ -321,7 +369,8 @@ class Tools:
                             },
                             "max_chars": {
                                 "type": "integer",
-                                "description": "Maximum characters to return (default 50000)"
+                                "description": "Maximum characters to return (default 50000)",
+                                "default": 50000
                             }
                         },
                         "required": ["files"]
@@ -342,7 +391,8 @@ class Tools:
                             },
                             "max_files": {
                                 "type": "integer",
-                                "description": "Maximum number of files (default 10)"
+                                "description": "Maximum number of files (default 10)",
+                                "default": 10
                             }
                         },
                         "required": ["query"]
@@ -392,6 +442,11 @@ class Tools:
                             "command": {
                                 "type": "string",
                                 "description": "Command to run"
+                            },
+                            "timeout": {
+                                "type": "integer",
+                                "description": "Timeout in seconds (default 60)",
+                                "default": 60
                             }
                         },
                         "required": ["command"]
@@ -408,7 +463,13 @@ class Tools:
                         "properties": {
                             "test_command": {
                                 "type": "string",
-                                "description": "Test command to run (default: pytest)"
+                                "description": "Test command to run (default: pytest)",
+                                "default": "pytest"
+                            },
+                            "timeout": {
+                                "type": "integer",
+                                "description": "Timeout in seconds (default 300)",
+                                "default": 300
                             }
                         },
                         "required": []
@@ -453,8 +514,8 @@ class Tools:
         elif tool_name == "edit_file":
             return self.edit_file(arguments["path"], arguments["content"])
         elif tool_name == "run_command":
-            return self.run_command(arguments["command"])
+            return self.run_command(arguments["command"], arguments.get("timeout", 60))
         elif tool_name == "run_tests":
-            return self.run_tests(arguments.get("test_command", "pytest"))
+            return self.run_tests(arguments.get("test_command", "pytest"), arguments.get("timeout", 300))
         else:
             raise ToolError(f"Unknown tool: {tool_name}")

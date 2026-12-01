@@ -4,7 +4,7 @@ import sys
 
 import pytest
 
-from toku.tools import Tools, ToolError
+from toku.tools import Tools, ToolError, MAX_COMMAND_OUTPUT, MAX_SEARCH_RESULTS, MAX_LIST_FILES
 
 
 @pytest.fixture
@@ -98,3 +98,114 @@ def test_run_command_and_tests(tools):
 def test_unknown_tool_rejected(tools):
     with pytest.raises(ToolError):
         tools.execute_tool("rm_rf", {})
+
+
+def test_run_command_truncates_large_output(tools, project):
+    """Command output is truncated to MAX_COMMAND_OUTPUT characters."""
+    # Write a script that generates large output to avoid command line length limits
+    script = project / "gen_output.py"
+    large_output = "x" * (MAX_COMMAND_OUTPUT + 1000)
+    script.write_text(f"print('{large_output}')", encoding="utf-8")
+    
+    result = tools.run_command(f'"{sys.executable}" {script}')
+    assert len(result["stdout"]) <= MAX_COMMAND_OUTPUT + len("\n... (truncated)")
+    assert result["stdout"].endswith("(truncated)")
+
+
+def test_run_command_stderr_truncated(tools, project):
+    """Stderr is also truncated."""
+    script = project / "gen_error.py"
+    large_error = "e" * (MAX_COMMAND_OUTPUT + 500)
+    script.write_text(f"import sys; sys.stderr.write('{large_error}')", encoding="utf-8")
+    
+    result = tools.run_command(f'"{sys.executable}" {script}')
+    assert len(result["stderr"]) <= MAX_COMMAND_OUTPUT + len("\n... (truncated)")
+    assert result["stderr"].endswith("(truncated)")
+
+
+def test_search_code_limits_results(tools, project):
+    """search_code returns at most MAX_SEARCH_RESULTS results plus truncation indicator."""
+    # Create a file with many matching lines
+    large_file = project / "large.py"
+    lines = [f"def func_{i}():\n    pass\n" for i in range(MAX_SEARCH_RESULTS + 10)]
+    large_file.write_text("".join(lines), encoding="utf-8")
+
+    results = tools.search_code("def func_", path="large.py")
+    # Should have MAX_SEARCH_RESULTS real results + 1 truncation indicator
+    assert len(results) == MAX_SEARCH_RESULTS + 1
+    # Last entry should be the truncation indicator
+    assert results[-1]["file"] == "... (truncated)"
+    assert results[-1]["line"] == 0
+    assert "shown" in results[-1]["content"].lower()
+
+
+def test_search_code_small_results_not_truncated(tools, project):
+    """Small search results are not truncated."""
+    large_file = project / "small.py"
+    lines = [f"def func_{i}():\n    pass\n" for i in range(5)]
+    large_file.write_text("".join(lines), encoding="utf-8")
+
+    results = tools.search_code("def func_", path="small.py")
+    assert len(results) == 5
+    assert all(r["file"] != "... (truncated)" for r in results)
+
+
+def test_list_files_truncates_large_directory(tools, project):
+    """list_files returns exactly MAX_LIST_FILES entries when truncated."""
+    # Create many files
+    for i in range(MAX_LIST_FILES + 10):
+        (project / f"file_{i}.py").write_text(f"x = {i}\n", encoding="utf-8")
+
+    results = tools.list_files(".")
+    # Should have exactly MAX_LIST_FILES entries (including truncated marker)
+    assert len(results) == MAX_LIST_FILES
+    assert results[-1]["type"] == "truncated"
+    assert "more entries" in results[-1]["name"]
+
+
+def test_list_files_small_directory_not_truncated(tools):
+    """Small directories are not truncated."""
+    results = tools.list_files(".")
+    assert len(results) == 3  # pkg, tests, notes.txt
+    assert all(r["type"] != "truncated" for r in results)
+
+
+def test_run_command_small_output_not_truncated(tools):
+    """Small command output is returned as-is."""
+    result = tools.run_command(f'"{sys.executable}" -c "print(\'small\')"')
+    assert result["stdout"] == "small\n"
+    assert not result["stdout"].endswith("(truncated)")
+
+
+def test_run_tests_inherits_truncation(tools, project):
+    """run_tests uses run_command and inherits truncation."""
+    # Create a test that produces large output
+    test_file = project / "test_large.py"
+    large_output = "x" * (MAX_COMMAND_OUTPUT + 100)
+    test_file.write_text(
+        f"def test_large():\n    print('{large_output}')\n",
+        encoding="utf-8",
+    )
+    result = tools.run_tests(f'"{sys.executable}" -m pytest {test_file} -v')
+    # The test output should be truncated
+    assert len(result["stdout"]) <= MAX_COMMAND_OUTPUT + len("\n... (truncated)")
+
+
+def test_run_command_timeout_parameter(tools):
+    """run_command accepts timeout parameter."""
+    result = tools.run_command(f'"{sys.executable}" -c "import time; time.sleep(0.1)"', timeout=10)
+    assert result["returncode"] == 0
+
+
+def test_run_tests_timeout_parameter(tools):
+    """run_tests accepts timeout parameter."""
+    result = tools.run_tests(f'"{sys.executable}" -c "print(\'ok\')"', timeout=10)
+    assert result["returncode"] == 0
+
+
+def test_search_code_truncate_edge_case(tools):
+    """_truncate handles edge case where suffix is longer than max_chars."""
+    from toku.tools import _truncate
+    result = _truncate("hello world", 5)
+    assert len(result) <= 5
+    assert result == "hello"
