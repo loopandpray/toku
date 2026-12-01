@@ -140,7 +140,7 @@ Toku can connect to MCP servers over stdio and exposes their tools to the model 
 }
 ```
 
-Servers start on first use; `/mcp` shows connection status, tool counts and any startup error, and `/mcp restart` reconnects after you edit the config. MCP tool calls require approval like any other mutating tool.
+Servers configured in `~/.toku/mcp.json` start on first use. Before launching a project-defined server, Toku shows its executable, arguments and environment override names and asks for confirmation. This also applies to project overrides of user-defined servers and runs with `--auto-approve`. Declining keeps the server offline. Use `/mcp` to see its status or `/mcp restart` to reload the configuration and review startup again. MCP tool calls use the usual tool approval settings.
 
 ## Safety
 
@@ -165,7 +165,7 @@ Approve edit_file?
    No, skip it
 ```
 
-The last two options last until the session ends; "run it now" re-prompts next time. When input is piped (no terminal), the same choices appear as a numbered prompt.
+Remembered approvals expire when you clear or load a session. Toku also disconnects MCP servers when you switch sessions. When input is piped, the same tool approval choices appear as a numbered prompt.
 
 - `--ask-reads` restores a prompt for read-only tools; `--auto-approve` removes all prompts.
 

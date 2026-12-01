@@ -73,7 +73,8 @@ class TokuCompleter(Completer):
     """Tab completion for slash commands and @file tags."""
 
     def __init__(self, project_root: Path):
-        self.project_root = Path(project_root)
+        self.perm = PermissionManager(project_root)
+        self.project_root = self.perm.project_root
 
     def get_completions(self, document, complete_event):
         text = document.text_before_cursor
@@ -104,8 +105,10 @@ class TokuCompleter(Completer):
             base = self.project_root
 
         try:
-            entries = sorted(base.iterdir(), key=lambda p: (p.is_file(), p.name.lower()))
-        except OSError:
+            base = self.perm.validate_path(base)
+            entries = sorted((p for p in base.iterdir() if self.perm.is_safe_path(p)),
+                             key=lambda p: (p.is_file(), p.name.lower()))
+        except (OSError, PathPermissionError):
             return
 
         for entry in entries:

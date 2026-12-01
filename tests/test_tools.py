@@ -203,9 +203,81 @@ def test_run_tests_timeout_parameter(tools):
     assert result["returncode"] == 0
 
 
-def test_search_code_truncate_edge_case(tools):
-    """_truncate handles edge case where suffix is longer than max_chars."""
-    from toku.tools import _truncate
-    result = _truncate("hello world", 5)
-    assert len(result) <= 5
-    assert result == "hello"
+def test_command_streams_share_budget(tools):
+    size = MAX_COMMAND_OUTPUT * 30
+    cmd = f'"{sys.executable}" -c "import sys; print(\'a\' * {size}); sys.stderr.write(\'b\' * {size}); sys.exit(7)"'
+    result = tools.run_command(cmd)
+    assert result["returncode"] == 7
+    assert len(result["stdout"]) + len(result["stderr"]) <= MAX_COMMAND_OUTPUT
+    for stream, prefix in (("stdout", "a"), ("stderr", "b")):
+        assert result[stream].startswith(prefix)
+        assert result[stream].endswith("(truncated)")
+
+
+def test_command_timeout(tools):
+    with pytest.raises(ToolError, match="timed out"):
+        tools.run_command(f'"{sys.executable}" -c "import time; time.sleep(1)"', timeout=0.1)
+
+
+def test_command_inside_running_event_loop(tools):
+    import asyncio
+
+    async def call_tool():
+        return tools.run_command(f'"{sys.executable}" -c "print(42)"')
+
+    assert asyncio.run(call_tool())["stdout"] == "42\n"
+
+
+def test_context_returns_contents_and_respects_budget(tools):
+    result = tools.execute_tool("get_context", {"files": ["notes.txt", "pkg/core.py"]})
+    assert "path: notes.txt" in result and "hello\n" in result and "def add" in result
+    assert len(tools.get_context(["missing.txt", "pkg/core.py"], max_chars=58)) <= 58
+    with pytest.raises(ToolError, match="outside project root"):
+        tools.get_context(["../outside.txt"])
+    with pytest.raises(ToolError, match="outside project root"):
+        tools.find_symbols("outside", "..")
+
+
+def test_file_tools_enforce_boundary_for_links(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    outside = tmp_path / "fixture.py"
+    outside.write_text("def fixture(): pass", encoding="utf-8")
+    try:
+        (project / "source.py").symlink_to(outside)
+        (project / "notes.txt.bak").symlink_to(outside)
+    except OSError as exc:
+        pytest.skip(f"symlinks unavailable: {exc}")
+    notes = project / "notes.txt"
+    notes.write_text("original", encoding="utf-8")
+    tools = Tools(project)
+    assert tools.search_code("fixture") == []
+    assert tools.find_symbols("fixture") == []
+    with pytest.raises(ToolError, match="outside project root"):
+        tools.edit_file("notes.txt", "updated")
+    assert notes.read_text() == "original"
+    assert outside.read_text() == "def fixture(): pass"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows directory junction")
+def test_windows_junctions_respect_project_boundary(tmp_path):
+    import _winapi
+
+    project = tmp_path / "project"
+    outside = tmp_path / "outside"
+    project.mkdir()
+    outside.mkdir()
+    (outside / "fixture.py").write_text("def fixture(): pass", encoding="utf-8")
+    (project / "notes.txt").write_text("original", encoding="utf-8")
+    for name in ("linked", "notes.txt.bak"):
+        _winapi.CreateJunction(str(outside), str(project / name))
+    tools = Tools(project)
+    assert tools.search_code("fixture") == []
+    assert tools.find_symbols("fixture") == []
+    assert "linked" not in {entry["name"] for entry in tools.list_files()}
+    with pytest.raises(ToolError, match="outside project root"):
+        tools.get_context(["linked/fixture.py"])
+    with pytest.raises(ToolError, match="outside project root"):
+        tools.edit_file("notes.txt", "updated")
+    assert (project / "notes.txt").read_text() == "original"
+    assert list(outside.iterdir()) == [outside / "fixture.py"]

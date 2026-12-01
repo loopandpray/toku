@@ -25,7 +25,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from . import __version__
 
@@ -58,6 +58,7 @@ class MCPServerConfig:
     command: str
     args: List[str] = field(default_factory=list)
     env: Dict[str, str] = field(default_factory=dict)
+    project_defined: bool = False
 
 
 def config_paths(project_root: Path) -> List[Path]:
@@ -70,7 +71,8 @@ def config_paths(project_root: Path) -> List[Path]:
 def load_configs(project_root: Path) -> Dict[str, MCPServerConfig]:
     """Load MCP server definitions, with project config overriding user config."""
     configs: Dict[str, MCPServerConfig] = {}
-    for path in config_paths(project_root):
+    user_path, project_path = config_paths(project_root)
+    for path in (user_path, project_path):
         if not path.is_file():
             continue
         try:
@@ -85,6 +87,7 @@ def load_configs(project_root: Path) -> Dict[str, MCPServerConfig]:
                 command=spec["command"],
                 args=[str(a) for a in spec.get("args", [])],
                 env={str(k): str(v) for k, v in (spec.get("env") or {}).items()},
+                project_defined=path == project_path,
             )
     return configs
 
@@ -261,14 +264,20 @@ class MCPClient:
 class MCPManager:
     """Owns the configured MCP servers and their tool catalogs."""
 
-    def __init__(self, configs: Dict[str, MCPServerConfig]):
+    def __init__(self, configs: Dict[str, MCPServerConfig], *,
+                 approve_start: Optional[Callable[[MCPServerConfig], bool]] = None,
+                 project_root: Optional[Path] = None):
         self.configs = configs
+        self.approve_start = approve_start
+        self.project_root = project_root
         self.clients: Dict[str, MCPClient] = {}
         self.errors: Dict[str, str] = {}
 
     @classmethod
-    def from_config(cls, project_root: Path) -> "MCPManager":
-        return cls(load_configs(Path(project_root)))
+    def from_config(cls, project_root: Path, *,
+                    approve_start: Optional[Callable[[MCPServerConfig], bool]] = None) -> "MCPManager":
+        root = Path(project_root).resolve()
+        return cls(load_configs(root), approve_start=approve_start, project_root=root)
 
     @property
     def configured(self) -> List[str]:
@@ -278,6 +287,9 @@ class MCPManager:
         """Start every configured server that is not running yet."""
         for name, config in self.configs.items():
             if name in self.clients or name in self.errors:
+                continue
+            if config.project_defined and not (self.approve_start and self.approve_start(config)):
+                self.errors[name] = "Startup was not approved"
                 continue
             client = MCPClient(name, config.command, config.args, config.env)
             try:
@@ -291,9 +303,14 @@ class MCPManager:
                 self.errors[name] = f"{type(e).__name__}: {e}"
                 client.close()
 
-    def restart(self) -> None:
+    def reset(self) -> None:
         self.close_all()
         self.errors.clear()
+        if self.project_root is not None:
+            self.configs = load_configs(self.project_root)
+
+    def restart(self) -> None:
+        self.reset()
         self.start_all()
 
     def close_all(self) -> None:

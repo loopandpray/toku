@@ -226,6 +226,52 @@ def test_clear_history_keeps_system_prompt(agent):
     assert agent.messages[0]["role"] == "system"
 
 
+@pytest.mark.parametrize("tool,key", [("run_tests", "test_command"), ("run_command", "command")])
+def test_full_command_visible_before_approval(agent, monkeypatch, tool, key):
+    import io
+    from rich.console import Console
+
+    command = "echo " + "x" * 110 + " [red]literal :smile: suffix[/red]"
+    output = io.StringIO()
+    agent.ui.console = Console(file=output, width=240)
+    call = {"id": "long", "type": "function",
+            "function": {"name": tool, "arguments": json.dumps({key: command})}}
+    agent.llm = StubLLM([{"tool_calls": [call]}, {"text": "Skipped."}])
+
+    def decline(name):
+        assert command in output.getvalue()
+        return "skip"
+
+    monkeypatch.setattr(agent, "_ask_approval", decline)
+    assert agent.chat("review") == "Skipped."
+
+
+@pytest.mark.parametrize("switch", ["clear", "load"])
+def test_session_switch_expires_approvals(agent, switch):
+    agent.save_session("snapshot")
+    agent.session_approved.add("run_command")
+    agent.allow_all_tools = True
+    if switch == "clear":
+        agent.clear_history()
+    else:
+        assert agent.load_session("snapshot")
+    assert agent._needs_approval("run_command", auto_approve=False)
+    assert agent._needs_approval("edit_file", auto_approve=False)
+
+
+def test_mcp_prompt_precedes_start_even_with_auto_approve(agent, monkeypatch):
+    from toku.mcp import MCPClient, MCPServerConfig
+
+    agent.mcp.configs["local"] = MCPServerConfig("local", "unused", project_defined=True)
+    agent.llm = StubLLM([{"text": "Done."}])
+    prompts = []
+    monkeypatch.setattr("toku.agent.Confirm.ask", lambda *a, **kw: prompts.append(a) or False)
+    monkeypatch.setattr(MCPClient, "start", lambda self: pytest.fail("unapproved startup"))
+    assert agent.chat("hello", auto_approve=True) == "Done."
+    assert len(prompts) == 1
+    assert "local" in agent.mcp.errors
+
+
 class StreamingStub(StubLLM):
     """Stub that drives the stream callbacks like a real provider would."""
 

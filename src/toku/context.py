@@ -6,12 +6,15 @@ from typing import List, Dict, Any, Optional
 import fnmatch
 import re
 
+from .permissions import PathPermissionError, PermissionManager
+
 
 class ContextManager:
     """Manages project context and relevant code selection."""
     
     def __init__(self, project_root: Optional[Path] = None):
-        self.project_root = Path(project_root).resolve() if project_root else Path.cwd().resolve()
+        self.perm = PermissionManager(project_root)
+        self.project_root = self.perm.project_root
         self.ignore_patterns = self._load_ignore_patterns()
     
     def _load_ignore_patterns(self) -> List[str]:
@@ -23,7 +26,7 @@ class ContextManager:
         ]
         
         gitignore = self.project_root / '.gitignore'
-        if gitignore.exists():
+        if self.perm.is_safe_path(gitignore) and gitignore.is_file():
             try:
                 with open(gitignore) as f:
                     for line in f:
@@ -76,7 +79,7 @@ class ContextManager:
                 if fnmatch.fnmatch(part, pattern):
                     return True
         
-        return False
+        return not self.perm.is_safe_path(path)
     
     def discover_files(self, max_files: int = 1000) -> List[Dict[str, Any]]:
         """Discover all files in the project."""
@@ -125,11 +128,10 @@ class ContextManager:
         """Load project guidance from AGENTS.md (or CLAUDE.md / CONTRIBUTING.md)."""
         for name in ('AGENTS.md', 'CLAUDE.md'):
             guidance_file = self.project_root / name
-            if guidance_file.is_file():
+            if self.perm.is_safe_path(guidance_file) and guidance_file.is_file():
                 try:
-                    content = guidance_file.read_text(encoding='utf-8')
-                    # Keep the prompt bounded even if the guidance file is huge.
-                    return content[:20000]
+                    with guidance_file.open(encoding='utf-8') as stream:
+                        return stream.read(20000)
                 except (UnicodeError, OSError):
                     continue
         return ""
@@ -244,7 +246,7 @@ class ContextManager:
     
     def find_symbols(self, query: str, path: Optional[str] = None, max_results: int = 50) -> List[Dict[str, Any]]:
         """Find function/class/method definitions matching a query."""
-        target = self.project_root / (path or '')
+        target = self.perm.validate_path(path or '.')
         results = []
         
         if not target.exists():
@@ -299,10 +301,11 @@ class ContextManager:
                 break
             
             try:
-                if file_path.stat().st_size > 500 * 1024:  # Skip large files
+                resolved = self.perm.validate_path(file_path)
+                if resolved.stat().st_size > 500 * 1024:  # Skip large files
                     continue
                 
-                with open(file_path, 'r', encoding='utf-8') as f:
+                with resolved.open(encoding='utf-8') as f:
                     lines = f.readlines()
                 
                 for line_num, line in enumerate(lines, 1):
@@ -332,7 +335,7 @@ class ContextManager:
                     
                     if len(results) >= max_results:
                         break
-            except (UnicodeError, PermissionError, Exception):
+            except (UnicodeError, OSError, PathPermissionError):
                 continue
         
         # Sort by file path and line number
@@ -348,30 +351,26 @@ class ContextManager:
             if total_chars >= max_chars:
                 break
             
-            full_path = self.project_root / file_path
+            full_path = self.perm.validate_path(file_path)
+            remaining = max_chars - total_chars
             
             try:
-                if not full_path.exists():
-                    context_parts.append(f"\n# File not found: {file_path}\n")
-                    continue
-                
-                # Read file content
+                rel_path = full_path.relative_to(self.project_root).as_posix()
+                header = f"\n<FILE>\npath: {rel_path}\n</FILE>\n\n"
+                available = max(0, remaining - len(header) - 1)
                 with open(full_path, 'r', encoding='utf-8') as f:
-                    content = f.read()
-                
-                # Truncate if needed
-                if len(content) > max_chars - total_chars:
-                    content = content[:max_chars - total_chars]
-                    if len(content) > 100:
-                        content = content[:-100] + f"\n\n... (truncated, total file size: {len(content) + 100} chars)\n"
-                
-                rel_path = str(full_path.relative_to(self.project_root)).replace('\\', '/')
-                context_parts.append(f"\n<FILE>\n{path}: {rel_path}\n</FILE>\n\n{content}\n")
-                total_chars += len(content) + len(rel_path)
-                
+                    content = f.read(available + 1)
+                if len(content) > available:
+                    marker = "\n... (truncated)"
+                    content = (content[:max(0, available - len(marker))] + marker)[:available]
+                part = f"{header}{content}\n"
+            except FileNotFoundError:
+                part = f"\n# File not found: {file_path}\n"
             except UnicodeError:
-                context_parts.append(f"\n# Binary or non-UTF8 file: {file_path}\n")
-            except Exception:
-                context_parts.append(f"\n# Error reading: {file_path}\n")
+                part = f"\n# Binary or non-UTF8 file: {file_path}\n"
+            except OSError:
+                part = f"\n# Error reading: {file_path}\n"
+            context_parts.append(part[:remaining])
+            total_chars += len(context_parts[-1])
         
         return ''.join(context_parts)

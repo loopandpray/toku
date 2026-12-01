@@ -10,11 +10,12 @@ from typing import Callable, List, Dict, Any, Optional, Sequence, Tuple
 from datetime import datetime
 
 from rich.console import Console
-from rich.prompt import Prompt
+from rich.prompt import Confirm, Prompt
 from rich.syntax import Syntax
+from rich.text import Text
 
 from .llm import LLMClient, LLMError
-from .mcp import MCPManager
+from .mcp import MCPManager, MCPServerConfig
 from .select import SelectorUnavailable, select_option
 from .tools import Tools
 from .ui import AgentUI, compact_json, tool_detail
@@ -67,7 +68,7 @@ class Agent:
     ):
         self.llm = LLMClient(stream=True)
         root = Path(project_root).resolve() if project_root else Path.cwd().resolve()
-        self.mcp = MCPManager.from_config(root)
+        self.mcp = MCPManager.from_config(root, approve_start=self._approve_mcp_start)
         self.tools = Tools(root, mcp_manager=self.mcp)
         self.approve_reads = approve_reads
         self.console = Console()
@@ -89,6 +90,21 @@ class Agent:
         self._ensure_system_message()
 
     # ---------------------------------------------------------------- approvals
+
+    def _approve_mcp_start(self, config: MCPServerConfig) -> bool:
+        self.ui.print(Text(f"Project MCP server {ascii(config.name)} requests startup."))
+        self.ui.print(Text(json.dumps([config.command, *config.args]), overflow="fold"))
+        if config.env:
+            self.ui.print(Text("Environment overrides in .toku/mcp.json: " + json.dumps(sorted(config.env))))
+        try:
+            return Confirm.ask("Start this server?", default=False, console=self.console)
+        except EOFError:
+            return False
+
+    def _reset_session_approvals(self) -> None:
+        self.session_approved.clear()
+        self.allow_all_tools = False
+        self.mcp.reset()
 
     def _ask_approval(self, tool_name: str) -> str:
         """Select an approval from a list; returns run, remember, all or skip."""
@@ -281,6 +297,7 @@ class Agent:
         except (OSError, json.JSONDecodeError):
             return False
 
+        self._reset_session_approvals()
         self.messages = session_data.get("messages") or []
         self._ensure_system_message()
         self.session_name = session_file.stem
@@ -527,7 +544,13 @@ class Agent:
 
                 if self._needs_approval(tool_name, auto_approve):
                     self.ui.print(f"\n[bold yellow]Tool request:[/bold yellow] {tool_name}")
-                    self.ui.print(f"[dim]Arguments:[/dim] {compact_json(arguments)}")
+                    if tool_name in {"run_command", "run_tests"}:
+                        preview_args = dict(arguments)
+                        if tool_name == "run_tests":
+                            preview_args.setdefault("test_command", "pytest")
+                        self.ui.print(Text(json.dumps(preview_args), overflow="fold"))
+                    else:
+                        self.ui.print(f"[dim]Arguments:[/dim] {compact_json(arguments)}")
 
                     if tool_name == "edit_file" and "content" in arguments:
                         new_content = arguments["content"]
@@ -595,6 +618,7 @@ class Agent:
     def clear_history(self) -> str:
         """Drop history and start a new session, keeping the system prompt."""
         previous = self.session_name
+        self._reset_session_approvals()
         self.messages = []
         self._ensure_system_message()
         self._start_new_session_name()

@@ -1,11 +1,14 @@
 """Tools for file operations, searching, and command execution."""
 
+import asyncio
+import locale
 import os
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 
-from .permissions import PermissionManager
+from .permissions import PathPermissionError
 from .context import ContextManager
 from .mcp import MCPManager, TOOL_PREFIX
 
@@ -21,16 +24,58 @@ MAX_SEARCH_RESULTS = 50  # Maximum search results to return
 MAX_LIST_FILES = 200  # Maximum files to list
 
 
-def _truncate(text: str, max_chars: int, suffix: str = "\n... (truncated)") -> str:
-    """Truncate text to max_chars, adding a suffix if truncated."""
-    if len(text) <= max_chars:
-        return text
-    # Reserve space for the suffix
-    available = max_chars - len(suffix)
-    if available <= 0:
-        # Suffix doesn't fit, just truncate without suffix
-        return text[:max_chars]
-    return text[:available] + suffix
+class _CommandOutput(asyncio.SubprocessProtocol):
+    """Drain both pipes, sharing the prefix budget when both produce output."""
+
+    def __init__(self):
+        self.buffers = {1: bytearray(), 2: bytearray()}
+        self.received = {1: 0, 2: 0}
+        self.closed = asyncio.get_running_loop().create_future()
+
+    def pipe_data_received(self, fd: int, data: bytes) -> None:
+        self.received[fd] += len(data)
+        current = self.buffers[fd]
+        other = self.buffers[2 if fd == 1 else 1]
+        # Either stream can borrow the unused part of the other's half.
+        capacity = MAX_COMMAND_OUTPUT - min(len(other), MAX_COMMAND_OUTPUT // 2)
+        count = min(len(data), capacity - len(current))
+        del other[MAX_COMMAND_OUTPUT - len(current) - count:]
+        current.extend(memoryview(data)[:count])
+
+    def connection_lost(self, exc) -> None:
+        if not self.closed.done():
+            if exc is None:
+                self.closed.set_result(None)
+            else:
+                self.closed.set_exception(exc)
+
+    def text(self, fd: int) -> str:
+        data = self.buffers[fd]
+        if self.received[fd] > len(data):
+            marker = b"\n... (truncated)"
+            data = data[:max(0, len(data) - len(marker))] + marker[:len(data)]
+        text = data.decode(locale.getpreferredencoding(False), errors="replace")
+        return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+async def _run_command(command: str, cwd: Path, timeout: int) -> Dict[str, Any]:
+    loop = asyncio.get_running_loop()
+    transport, output = await loop.subprocess_shell(
+        _CommandOutput, command, cwd=cwd, stdin=None, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        await asyncio.wait_for(asyncio.shield(output.closed), timeout)
+        returncode = transport.get_returncode()
+        return {
+            "command": command,
+            "stdout": output.text(1),
+            "stderr": output.text(2),
+            "returncode": returncode,
+            "success": returncode == 0,
+        }
+    finally:
+        transport.close()
+        await output.closed
 
 
 class Tools:
@@ -38,8 +83,8 @@ class Tools:
     
     def __init__(self, project_root: Optional[Path] = None, mcp_manager: Optional[MCPManager] = None):
         self.project_root = Path(project_root).resolve() if project_root else Path.cwd().resolve()
-        self.perm = PermissionManager(self.project_root)
         self.ctx = ContextManager(self.project_root)
+        self.perm = self.ctx.perm
         self.mcp = mcp_manager
         self.ignore_patterns = self.ctx.ignore_patterns
     
@@ -130,9 +175,10 @@ class Tools:
                 if len(results) >= MAX_SEARCH_RESULTS:
                     break
                 try:
-                    if file_path.stat().st_size > 1024 * 1024:
+                    resolved = self.perm.validate_path(file_path)
+                    if resolved.stat().st_size > 1024 * 1024:
                         continue
-                    with open(file_path, 'r', encoding='utf-8') as f:
+                    with resolved.open(encoding='utf-8') as f:
                         for i, line in enumerate(f, 1):
                             if query.lower() in line.lower():
                                 results.append({
@@ -142,7 +188,7 @@ class Tools:
                                 })
                                 if len(results) >= MAX_SEARCH_RESULTS:
                                     break
-                except (UnicodeError, PermissionError):
+                except (UnicodeError, OSError, PathPermissionError):
                     continue
             
             # Add truncation indicator if we hit the limit
@@ -193,7 +239,9 @@ class Tools:
             # Create backup if file exists
             backup_path = None
             if target.exists() and create_backup:
-                backup_path = target.with_suffix(target.suffix + '.bak')
+                backup_path = self.perm.validate_path(target.with_suffix(target.suffix + '.bak'))
+                if backup_path.is_dir():
+                    raise ToolError(f"Backup destination is a directory: {backup_path}")
                 import shutil
                 shutil.copy2(target, backup_path)
             
@@ -214,26 +262,14 @@ class Tools:
     def run_command(self, command: str, timeout: int = 60) -> Dict[str, Any]:
         """Run a shell command."""
         try:
-            result = subprocess.run(
-                command,
-                shell=True,
-                cwd=self.project_root,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
-            # Truncate output to prevent context overflow - share budget between stdout/stderr
-            # Each gets half the budget, but if one is empty the other can use more
-            stdout = _truncate(result.stdout, MAX_COMMAND_OUTPUT)
-            stderr = _truncate(result.stderr, MAX_COMMAND_OUTPUT)
-            return {
-                "command": command,
-                "stdout": stdout,
-                "stderr": stderr,
-                "returncode": result.returncode,
-                "success": result.returncode == 0,
-            }
-        except subprocess.TimeoutExpired:
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                return asyncio.run(_run_command(command, self.project_root, timeout))
+            # Synchronous callers embedded in an async host need a separate loop.
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                return worker.submit(asyncio.run, _run_command(command, self.project_root, timeout)).result()
+        except TimeoutError:
             raise ToolError(f"Command timed out after {timeout} seconds: {command}")
         except Exception as e:
             raise ToolError(f"run_command failed: {e}")
